@@ -52,6 +52,8 @@ func pin(_ view: NSView, in parent: NSView, inset: CGFloat = 0) {
 }
 
 final class MarkdownTextView: NSTextView {
+    var continuesLists = true
+
     override func insertTab(_ sender: Any?) { insertText("    ", replacementRange: selectedRange()) }
 
     override func insertNewline(_ sender: Any?) {
@@ -66,7 +68,7 @@ final class MarkdownTextView: NSTextView {
         }
         let ns = prefix as NSString
         var continuation = ns.substring(with: match.range(at: 1))
-        if match.range(at: 2).location != NSNotFound {
+        if continuesLists, match.range(at: 2).location != NSNotFound {
             let marker = ns.substring(with: match.range(at: 2))
             if prefix.trimmingCharacters(in: .whitespaces) == ns.substring(with: match.range).trimmingCharacters(in: .whitespaces) {
                 insertText("\n", replacementRange: NSRange(location: lineRange.location, length: range.location - lineRange.location))

@@ -1,4 +1,9 @@
 import AppKit
+import Combine
+
+extension PreferencesStore {
+    static let shared = PreferencesStore(defaults: CommandLine.arguments.contains("--self-test") ? AppSelfTest.defaults : .standard)
+}
 
 @objc(MoyeApplication)
 final class MoyeApplication: NSApplication {
@@ -24,8 +29,15 @@ final class DocumentController: NSDocumentController {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let documents = DocumentController()
     private var testRunner: AppSelfTest?
+    private lazy var settings = SettingsWindowController()
+    private var themeObservation: AnyCancellable?
 
-    func applicationWillFinishLaunching(_ notification: Notification) { buildMenu() }
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        themeObservation = PreferencesStore.shared.$values.map(\.theme).removeDuplicates().sink {
+            NSApp.appearance = $0.appearance
+        }
+        buildMenu()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -61,11 +73,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         document.makeWindowControllers(); document.showWindows()
     }
 
+    @objc func showSettings(_ sender: Any?) {
+        settings.showWindow(sender)
+        settings.window?.makeKeyAndOrderFront(sender)
+    }
+
     @objc func showAbout(_ sender: Any?) {
         NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationName: "墨页 Moye", .applicationVersion: "1.0.0",
-            .credits: NSAttributedString(string: "轻盈的 Markdown 编辑器\n\nSwift · AppKit · WebKit\nMarked · KaTeX · DOMPurify\n\n公式与文字，自然相处。", attributes: [.font: NSFont.systemFont(ofSize: 12)]),
-            .version: "1"
+            .applicationName: "墨页 Moye",
+            .credits: NSAttributedString(string: "轻盈的 Markdown 编辑器\n\nSwift · AppKit · WebKit\nMarked · KaTeX · DOMPurify\n\n公式与文字，自然相处。", attributes: [.font: NSFont.systemFont(ofSize: 12)])
         ])
     }
 
@@ -84,6 +100,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let app = submenu("墨页")
         app.addItem(item("关于墨页", #selector(showAbout(_:)), target: self))
+        app.addItem(.separator())
+        app.addItem(item("设置…", #selector(showSettings(_:)), ",", target: self))
         app.addItem(.separator())
         let services = item("服务", nil); services.submenu = NSMenu(title: "服务"); app.addItem(services); NSApp.servicesMenu = services.submenu
         app.addItem(.separator())

@@ -36,8 +36,7 @@ final class PreviewController: NSObject, WKScriptMessageHandler, WKNavigationDel
     private let imageHandler = LocalImageHandler()
     private(set) var isReady = false
     private var latestText = ""
-    private var latestTheme = "light"
-    var fontSize: CGFloat = 16
+    private var latestOptions: [String: Any] = [:]
     var onOutline: (([[String: Any]]) -> Void)?
     var onRendered: ((Int, Int) -> Void)?
     var onScroll: ((Double) -> Void)?
@@ -64,11 +63,16 @@ final class PreviewController: NSObject, WKScriptMessageHandler, WKNavigationDel
         webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
     }
 
-    func render(_ text: String, theme: String) {
+    func render(_ text: String, theme: String, typography: PreviewTypography) {
         latestText = text
-        latestTheme = theme
+        latestOptions = ["theme": theme, "chineseFamily": typography.chineseFamily, "englishFamily": typography.englishFamily,
+                         "chineseSize": typography.chineseSize, "englishSize": typography.englishSize]
+        renderLatest()
+    }
+
+    private func renderLatest() {
         guard isReady else { return }
-        webView.callAsyncJavaScript("return window.moye.render(source, options)", arguments: ["source": text, "options": ["theme": theme, "fontSize": fontSize]], in: nil, in: .page) { _ in }
+        webView.callAsyncJavaScript("return window.moye.render(source, options)", arguments: ["source": latestText, "options": latestOptions], in: nil, in: .page) { _ in }
     }
 
     func scroll(to fraction: Double) {
@@ -84,7 +88,7 @@ final class PreviewController: NSObject, WKScriptMessageHandler, WKNavigationDel
         switch message.name {
         case "ready":
             isReady = true
-            render(latestText, theme: latestTheme)
+            renderLatest()
             onReady?()
         case "outline": onOutline?(message.body as? [[String: Any]] ?? [])
         case "rendered":

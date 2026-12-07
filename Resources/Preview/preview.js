@@ -7,10 +7,54 @@ let revision = 0;
 let suppressedScrollUntil = 0;
 const bridge = (name, body) => window.webkit?.messageHandlers[name]?.postMessage(body);
 
+// A bilingual font can contain both scripts, so font fallback order alone is insufficient.
+const chineseRun = /([“‘]?(?:[\p{Script_Extensions=Han}\p{Script=Bopomofo}\u3000-\u303F\uFE10-\uFE1F\uFE30-\uFE4F\uFF01-\uFF60\uFFE0-\uFFE6][\uFE00-\uFE0F\u{E0100}-\u{E01EF}]*)+[”’]?)/gu;
+
+function markChineseText() {
+  const walker = document.createTreeWalker(article, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+      return node.matches('pre,code,kbd,samp,math,svg,.math-inline,.math-display,.math-error,.empty')
+        ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+    }
+  });
+  let node = walker.nextNode();
+  while (node) {
+    const text = node;
+    node = walker.nextNode();
+    const parts = text.data.split(chineseRun);
+    if (parts.length === 1) continue;
+    const fragment = document.createDocumentFragment();
+    parts.forEach((part, index) => {
+      if (index % 2 === 0) {
+        if (part) fragment.append(part);
+      } else {
+        const span = document.createElement('span');
+        span.className = 'preview-chinese';
+        span.textContent = part;
+        fragment.append(span);
+      }
+    });
+    text.replaceWith(fragment);
+  }
+}
+
+function applyTypography(options) {
+  const style = document.documentElement.style;
+  const englishSize = options.englishSize || 16;
+  const chineseSize = options.chineseSize || 16;
+  style.setProperty('--reading-size', englishSize + 'px');
+  style.setProperty('--chinese-scale', (chineseSize / englishSize) + 'em');
+  for (const [property, family] of [['--chinese-family', options.chineseFamily], ['--english-family', options.englishFamily]]) {
+    if (family) style.setProperty(property, '"' + CSS.escape(family) + '"');
+    else style.removeProperty(property);
+  }
+}
+
 window.moye = {
   render(source, options = {}) {
     document.documentElement.dataset.theme = options.theme || 'light';
-    document.documentElement.style.setProperty('--reading-size', `${options.fontSize || 16}px`);
+    applyTypography(options);
     if (source === lastSource && !options.force) return;
     const currentRevision = ++revision;
     lastSource = source;
@@ -22,6 +66,7 @@ window.moye = {
       ADD_URI_SAFE_ATTR: ['xmlns']
     });
     if (!source.trim()) article.innerHTML = '<div class="empty"><div class="empty-symbol">文</div><h2>从一句话开始</h2><p>在左侧写下想法，这里会实时呈现。</p><p class="hint">Markdown · 数学公式 · 专注写作</p></div>';
+    markChineseText();
     outline = [...article.querySelectorAll('h1,h2,h3,h4,h5,h6')].map((heading, index) => {
       heading.id = `heading-${index}`;
       return {title: heading.textContent, level: Number(heading.tagName[1]), id: heading.id};

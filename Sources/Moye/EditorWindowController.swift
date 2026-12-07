@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 final class EditorWindowController: NSWindowController, NSWindowDelegate, NSTextViewDelegate, NSSplitViewDelegate {
     let textView = MarkdownTextView(frame: .zero)
@@ -20,12 +21,17 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
     private var syncingScroll = false
     private var observations: [NSObjectProtocol] = []
     private var appearanceObservation: NSKeyValueObservation?
+    private var preferencesObservation: AnyCancellable?
+    private let settings: PreferencesStore
+    private var preferences: AppPreferences
     private weak var sourceDocument: MarkdownDocument?
     private(set) var mode = 1
-    private var fontSize: CGFloat = CGFloat(UserDefaults.standard.integer(forKey: "editorFontSize").clamped(to: 12...24, fallback: 14))
+    private var splitFraction: CGFloat = 0.5
     var markdownDocument: MarkdownDocument { sourceDocument! }
 
-    init(document: MarkdownDocument) {
+    init(document: MarkdownDocument, settings: PreferencesStore = .shared) {
+        self.settings = settings
+        preferences = settings.values
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 800),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.minSize = NSSize(width: 720, height: 480)
@@ -42,16 +48,13 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
         buildInterface()
         configureEditor()
         configurePreview()
-        applyTheme()
         reloadDocument()
         updateDocumentStatus()
+        setMode(settings.lastViewMode)
         preview.load()
+        preferencesObservation = settings.$values.dropFirst().sink { [weak self] in self?.applyPreferences($0) }
         appearanceObservation = window.observe(\.effectiveAppearance) { [weak self] _, _ in
             DispatchQueue.main.async { self?.refreshAppearance() }
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.setMode(UserDefaults.standard.object(forKey: "viewMode") as? Int ?? 1)
         }
     }
 
@@ -92,7 +95,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
         let open = button("folder", title: "打开文件 · ⌘O", action: #selector(openFile(_:)))
         let save = button("square.and.arrow.down", title: "保存 · ⌘S", action: #selector(saveFile(_:)))
         let theme = button("circle.lefthalf.filled", title: "外观", action: #selector(showThemeMenu(_:)))
-        let actions = NSStackView(views: [open, save, theme]); actions.spacing = 9
+        let settingsButton = button("gearshape", title: "设置 · ⌘,", action: #selector(AppDelegate.showSettings(_:)))
+        settingsButton.target = NSApp.delegate
+        let actions = NSStackView(views: [open, save, theme, settingsButton]); actions.spacing = 9
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let bar = NSStackView(views: [identity, spacer, modeControl, actions]); bar.spacing = 24
@@ -102,7 +107,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
         identity.widthAnchor.constraint(greaterThanOrEqualToConstant: 170).isActive = true
 
         splitView.isVertical = true; splitView.dividerStyle = .thin; splitView.delegate = self
-        splitView.addArrangedSubview(editorPane); splitView.addArrangedSubview(previewPane)
+        splitView.arrangesAllSubviews = false
         addPaneHeader(to: editorPane, title: "MARKDOWN", trailing: label("⌘1", size: 10, color: Palette.muted), body: editorScroll)
         let outlineButton = button("list.bullet.indent", title: "文档目录", action: #selector(showOutline(_:)))
         let live = label("●  实时预览", size: 10, color: Palette.accent)
@@ -160,11 +165,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
         textView.backgroundColor = Palette.editor; textView.insertionPointColor = Palette.accent
         textView.textColor = Palette.ink; textView.delegate = self
         textView.setAccessibilityLabel("Markdown 源码编辑器")
-        configureFont()
+        textView.continuesLists = preferences.continuesLists
         editorScroll.documentView = textView
         lineRuler = LineNumberRuler(scrollView: editorScroll, textView: textView)
         editorScroll.verticalRulerView = lineRuler
-        editorScroll.hasVerticalRuler = true; editorScroll.rulersVisible = true
+        editorScroll.hasVerticalRuler = true; editorScroll.rulersVisible = preferences.showsLineNumbers
         editorScroll.contentView.postsBoundsChangedNotifications = true
         observations.append(NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: editorScroll.contentView, queue: .main) { [weak self] _ in
             self?.editorDidScroll()
@@ -172,6 +177,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     private func configureFont() {
+        let fontSize = CGFloat(preferences.editorSize + preferences.zoomOffset)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 7
         paragraph.defaultTabInterval = fontSize * 2.4
@@ -179,7 +185,6 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
         textView.defaultParagraphStyle = paragraph
         textView.typingAttributes = [.font: textView.font!, .foregroundColor: Palette.ink, .paragraphStyle: paragraph]
         textView.textStorage?.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: (textView.string as NSString).length))
-        preview.fontSize = fontSize + 2
     }
 
     private func configurePreview() {
@@ -189,7 +194,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
             self?.mathLabel.textColor = errors > 0 ? .systemOrange : Palette.accent
         }
         preview.onScroll = { [weak self] fraction in
-            guard let self, self.mode == 1, !self.syncingScroll else { return }
+            guard let self, self.mode == 1, self.preferences.syncsScrolling, !self.syncingScroll else { return }
             self.syncingScroll = true
             let maximum = max(0, self.textView.bounds.height - self.editorScroll.contentView.bounds.height)
             self.editorScroll.contentView.scroll(to: NSPoint(x: 0, y: maximum * fraction))
@@ -252,7 +257,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
         let range = NSRange(location: 0, length: (text as NSString).length)
         layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
         // Bound expensive highlighting without limiting editing or preview.
-        guard range.length < 250_000 else { return }
+        guard preferences.highlightsSyntax, range.length < 250_000 else { return }
         let rules: [(String, NSColor)] = [
             (#"(?m)^#{1,6} .+$"#, Palette.accent),
             (#"\*\*[^*\n]+\*\*"#, Palette.accent),
@@ -271,12 +276,12 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
 
     private func refreshPreview() {
         let dark = window?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        preview.render(markdownDocument.text, theme: dark ? "dark" : "light")
+        preview.render(markdownDocument.text, theme: dark ? "dark" : "light", typography: preferences.displayedTypography)
     }
 
     private func editorDidScroll() {
         lineRuler?.needsDisplay = true
-        guard mode == 1, !syncingScroll else { return }
+        guard mode == 1, preferences.syncsScrolling, !syncingScroll else { return }
         let maximum = max(0, textView.bounds.height - editorScroll.contentView.bounds.height)
         preview.scroll(to: maximum > 0 ? editorScroll.contentView.bounds.minY / maximum : 0)
     }
@@ -284,11 +289,21 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
     @objc func changeMode(_ sender: NSSegmentedControl) { setMode(sender.selectedSegment) }
     @objc func chooseMode(_ sender: NSMenuItem) { setMode(sender.tag) }
     func setMode(_ value: Int) {
-        mode = min(2, max(0, value)); modeControl.selectedSegment = mode
-        editorPane.isHidden = mode == 2; previewPane.isHidden = mode == 0
+        let next = min(2, max(0, value))
+        let wasSplit = splitView.arrangedSubviews.count == 2
+        if wasSplit, next != 1, splitView.bounds.width > 0 {
+            splitFraction = editorPane.frame.width / splitView.bounds.width
+        }
+        mode = next
+        modeControl.selectedSegment = mode
+        if mode == 0 { previewPane.removeFromSuperview() }
+        if mode == 2 { editorPane.removeFromSuperview() }
+        if mode != 2, editorPane.superview == nil { splitView.insertArrangedSubview(editorPane, at: 0) }
+        if mode != 0, previewPane.superview == nil { splitView.addArrangedSubview(previewPane) }
+        window?.contentView?.layoutSubtreeIfNeeded()
         splitView.adjustSubviews()
-        if mode == 1 { splitView.setPosition(splitView.bounds.width * 0.5, ofDividerAt: 0) }
-        UserDefaults.standard.set(mode, forKey: "viewMode")
+        if mode == 1, !wasSplit { splitView.setPosition(splitView.bounds.width * splitFraction, ofDividerAt: 0) }
+        settings.lastViewMode = mode
         if mode == 2 { window?.makeFirstResponder(preview.webView) }
         else { window?.makeFirstResponder(textView) }
         cursorLabel.isHidden = mode == 2
@@ -317,9 +332,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     @objc func zoom(_ sender: NSMenuItem) {
-        fontSize = min(24, max(12, sender.tag == 0 ? 14 : fontSize + CGFloat(sender.tag)))
-        UserDefaults.standard.set(Int(fontSize), forKey: "editorFontSize")
-        configureFont(); highlight(); refreshPreview()
+        settings.values.zoom(by: sender.tag)
     }
 
     @objc func showOutline(_ sender: NSButton) {
@@ -336,31 +349,29 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSText
 
     @objc func showThemeMenu(_ sender: NSButton) {
         let menu = NSMenu()
-        for (index, title) in ["跟随系统", "浅色", "深色"].enumerated() {
-            let item = NSMenuItem(title: title, action: #selector(chooseTheme(_:)), keyEquivalent: "")
-            item.target = self; item.tag = index
-            item.state = UserDefaults.standard.integer(forKey: "theme") == index ? .on : .off
+        for theme in AppTheme.allCases {
+            let item = NSMenuItem(title: theme.title, action: #selector(chooseTheme(_:)), keyEquivalent: "")
+            item.target = self; item.tag = theme.rawValue
+            item.state = preferences.theme == theme ? .on : .off
             menu.addItem(item)
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
     }
     @objc func chooseTheme(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(sender.tag, forKey: "theme")
-        for document in NSDocumentController.shared.documents {
-            for controller in document.windowControllers { (controller as? EditorWindowController)?.applyTheme() }
-        }
+        if let theme = AppTheme(rawValue: sender.tag) { settings.values.theme = theme }
     }
-    private func applyTheme() {
-        let theme = UserDefaults.standard.integer(forKey: "theme")
-        window?.appearance = theme == 1 ? NSAppearance(named: .aqua) : theme == 2 ? NSAppearance(named: .darkAqua) : nil
-        refreshAppearance()
+
+    private func applyPreferences(_ next: AppPreferences) {
+        let previous = preferences
+        preferences = next
+        if next.editorSize != previous.editorSize || next.zoomOffset != previous.zoomOffset { configureFont() }
+        if next.highlightsSyntax != previous.highlightsSyntax { highlight() }
+        if next.showsLineNumbers != previous.showsLineNumbers { editorScroll.rulersVisible = next.showsLineNumbers }
+        textView.continuesLists = next.continuesLists
+        if next.displayedTypography != previous.displayedTypography { refreshPreview() }
     }
     private func refreshAppearance() {
         highlight(); refreshPreview()
         textView.needsDisplay = true; lineRuler?.needsDisplay = true
     }
-}
-
-private extension Int {
-    func clamped(to range: ClosedRange<Int>, fallback: Int) -> Int { range.contains(self) ? self : fallback }
 }
